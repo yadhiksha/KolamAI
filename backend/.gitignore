@@ -1,0 +1,15 @@
+# Python files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local environment
+.venv/
+venv/
+ENV/
+env/
+
+# Package archives
+.pytest_cache/
+.coverage
+htmlcov/
