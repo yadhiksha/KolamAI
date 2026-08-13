@@ -346,8 +346,7 @@ class KolamAnalyzer:
             for dot in dots:
                 cx_val = int(round(dot["x"]))
                 cy_val = int(round(dot["y"]))
-                r_est = estimate_true_radius(img, cx_val, cy_val)
-                erase_r = max(2, int(round(r_est)) + 1)
+                erase_r = max(2, int(round(r_est)) - 1)
                 cv2.circle(img, (cx_val, cy_val), erase_r, 0, -1)
                 dot_clearance.append((dot["x"], dot["y"], erase_r))
 
@@ -583,114 +582,194 @@ class KolamAnalyzer:
                     graph.setdefault(u, []).append({"to": v, "id": i, "virtual": False, "path": frag})
                     graph.setdefault(v, []).append({"to": u, "id": i, "virtual": False, "path": frag[::-1]})
 
-                # 4c. Odd-degree vertices need a pen lift to make the trail Eulerian. Pair each odd
-                # vertex with its NEAREST unpaired odd vertex (not an arbitrary list order) so any
-                # necessary pen lift is as short/natural as possible, and mark it "virtual" so it is
-                # never drawn -- only used to tell the traversal where a stroke must end and a new one
-                # begins.
-                odd_vertices = [u for u, edges_u in graph.items() if len(edges_u) % 2 == 1]
-                virtual_id = len(raw_paths)
-                unpaired = list(odd_vertices)
-                while len(unpaired) > 1:
-                    u = unpaired.pop(0)
-                    best_j, best_d = -1, float('inf')
-                    for j, v in enumerate(unpaired):
-                        d = math.sqrt((vertex_coords[u][0] - vertex_coords[v][0]) ** 2 +
-                                       (vertex_coords[u][1] - vertex_coords[v][1]) ** 2)
-                        if d < best_d:
-                            best_d = d
-                            best_j = j
-                    v = unpaired.pop(best_j)
-                    graph.setdefault(u, []).append({"to": v, "id": virtual_id, "virtual": True, "path": None})
-                    graph.setdefault(v, []).append({"to": u, "id": virtual_id, "virtual": True, "path": None})
-                    virtual_id += 1
+                # Determine if the Kolam is genuinely one-stroke drawable before adding virtual edges
+                visited_nodes = set()
+                real_components = []
+                active_vertices = [u for u in graph if any(not e["virtual"] for e in graph[u])]
+                for start_node in active_vertices:
+                    if start_node in visited_nodes:
+                        continue
+                    comp = []
+                    queue = [start_node]
+                    visited_nodes.add(start_node)
+                    while queue:
+                        curr = queue.pop(0)
+                        comp.append(curr)
+                        for edge in graph.get(curr, []):
+                            if not edge["virtual"]:
+                                neigh = edge["to"]
+                                if neigh not in visited_nodes:
+                                    visited_nodes.add(neigh)
+                                    queue.append(neigh)
+                    real_components.append(comp)
 
-                # 4d. Hierholzer's algorithm with a "go straightest" tie-breaker at junctions, run once
-                # per remaining connected component so multiple separate motifs each become their own
-                # stroke (or set of strokes) instead of being silently merged.
-                used_edge_ids = set()
+                num_real_components = len(real_components)
+                odd_vertices = [u for u in graph if sum(1 for e in graph[u] if not e["virtual"]) % 2 == 1]
+                num_odd_degree = len(odd_vertices)
 
-                def edge_tangent(edge, u):
-                    # Direction the pen would be heading right after leaving vertex u via this edge.
-                    if edge["virtual"] or not edge["path"] or len(edge["path"]) < 2:
-                        vx = vertex_coords[edge["to"]][0] - vertex_coords[u][0]
-                        vy = vertex_coords[edge["to"]][1] - vertex_coords[u][1]
-                    else:
-                        p0, p1 = edge["path"][0], edge["path"][min(4, len(edge["path"]) - 1)]
-                        vx, vy = p1[0] - p0[0], p1[1] - p0[1]
-                    d = math.sqrt(vx * vx + vy * vy)
-                    return (vx / d, vy / d) if d > 0 else (0.0, 0.0)
+                is_one_stroke = (num_real_components == 1 and num_odd_degree in (0, 2))
 
-                def pick_next_edge(u, incoming_dir):
-                    options = [e for e in graph.get(u, []) if e["id"] not in used_edge_ids]
-                    if not options:
-                        return None
-                    if incoming_dir is None or len(options) == 1:
-                        return options[0]
-                    best_edge, best_score = options[0], -2.0
-                    for e in options:
-                        tx, ty = edge_tangent(e, u)
-                        score = incoming_dir[0] * tx + incoming_dir[1] * ty
-                        if score > best_score:
-                            best_score = score
-                            best_edge = e
-                    return best_edge
+                if is_one_stroke:
+                    # ==================================================
+                    # ONE-STROKE MODE (YES BRANCH)
+                    # ==================================================
+                    print(f"ONE-STROKE DRAWABLE DETECTED: components={num_real_components}, odd_degrees={num_odd_degree}")
+                    used_edge_ids = set()
 
-                def hierholzer(start_v):
-                    """
-                    Standard iterative Hierholzer's algorithm (vertex-stack, append-on-backtrack,
-                    then reverse). This is the version that is actually guaranteed to cover every
-                    edge exactly once, including edges belonging to sub-loops that branch off a
-                    vertex visited earlier in the walk -- a forward-only DFS (append edges as you
-                    advance, do nothing on backtrack) can strand those sub-loop edges unvisited
-                    whenever the main walk closes before revisiting that branch vertex. The
-                    directional "go straightest" bias from pick_next_edge still governs which edge
-                    is explored first at any junction; it just no longer risks correctness.
-                    """
-                    vertex_stack = [start_v]
-                    dir_stack = [None]
-                    edge_stack = [None]  # edge used to arrive at the vertex on top of vertex_stack
-                    result_edges = []
-                    while vertex_stack:
-                        u = vertex_stack[-1]
-                        edge = pick_next_edge(u, dir_stack[-1])
-                        if edge is not None:
-                            used_edge_ids.add(edge["id"])
-                            tx, ty = edge_tangent(edge, u)
-                            vertex_stack.append(edge["to"])
-                            dir_stack.append((tx, ty))
-                            edge_stack.append(edge)
+                    def edge_tangent(edge, u):
+                        if edge["virtual"] or not edge["path"] or len(edge["path"]) < 2:
+                            vx = vertex_coords[edge["to"]][0] - vertex_coords[u][0]
+                            vy = vertex_coords[edge["to"]][1] - vertex_coords[u][1]
                         else:
-                            popped_edge = edge_stack.pop()
-                            vertex_stack.pop()
-                            dir_stack.pop()
-                            if popped_edge is not None:
-                                result_edges.append(popped_edge)
-                    result_edges.reverse()
-                    return result_edges
+                            p0, p1 = edge["path"][0], edge["path"][min(4, len(edge["path"]) - 1)]
+                            vx, vy = p1[0] - p0[0], p1[1] - p0[1]
+                        d = math.sqrt(vx * vx + vy * vy)
+                        return (vx / d, vy / d) if d > 0 else (0.0, 0.0)
 
-                remaining_vertices = list(graph.keys())
-                for v in remaining_vertices:
-                    if any(e["id"] not in used_edge_ids for e in graph.get(v, [])):
-                        circuit = hierholzer(v)
-                        if not circuit:
-                            continue
-                        # 4e. Split the circuit into strokes at virtual (pen-lift) edges. Real edges
-                        # are merged point-for-point since they already share an endpoint.
-                        current_stroke = []
-                        for edge in circuit:
-                            if edge["virtual"]:
-                                if current_stroke:
-                                    completed_strokes.append(current_stroke)
-                                    current_stroke = []
-                                continue
-                            pts = edge["path"]
-                            if not current_stroke:
-                                current_stroke = list(pts)
+                    def pick_next_edge(u, incoming_dir):
+                        options = [e for e in graph.get(u, []) if e["id"] not in used_edge_ids and not e["virtual"]]
+                        if not options:
+                            return None
+                        if incoming_dir is None or len(options) == 1:
+                            return options[0]
+                        best_edge, best_score = options[0], -2.0
+                        for e in options:
+                            tx, ty = edge_tangent(e, u)
+                            score = incoming_dir[0] * tx + incoming_dir[1] * ty
+                            if score > best_score:
+                                best_score = score
+                                best_edge = e
+                        return best_edge
+
+                    def hierholzer(start_v):
+                        vertex_stack = [start_v]
+                        dir_stack = [None]
+                        edge_stack = [None]
+                        result_edges = []
+                        while vertex_stack:
+                            u = vertex_stack[-1]
+                            edge = pick_next_edge(u, dir_stack[-1])
+                            if edge is not None:
+                                used_edge_ids.add(edge["id"])
+                                tx, ty = edge_tangent(edge, u)
+                                vertex_stack.append(edge["to"])
+                                dir_stack.append((tx, ty))
+                                edge_stack.append(edge)
                             else:
-                                current_stroke.extend(pts[1:])
-                        if current_stroke:
-                            completed_strokes.append(current_stroke)
+                                popped_edge = edge_stack.pop()
+                                vertex_stack.pop()
+                                dir_stack.pop()
+                                if popped_edge is not None:
+                                    result_edges.append(popped_edge)
+                        result_edges.reverse()
+                        return result_edges
+
+                    # Start at one of the odd-degree vertices if present (Eulerian trail),
+                    # otherwise start at the first active vertex (Eulerian circuit)
+                    start_v = odd_vertices[0] if num_odd_degree == 2 else active_vertices[0]
+                    circuit = hierholzer(start_v)
+
+                    current_stroke = []
+                    for edge in circuit:
+                        pts = edge["path"]
+                        if not current_stroke:
+                            current_stroke = list(pts)
+                        else:
+                            current_stroke.extend(pts[1:])
+                    if current_stroke:
+                        completed_strokes.append(current_stroke)
+                else:
+                    # ==================================================
+                    # EXISTING MODE (NO BRANCH)
+                    # ==================================================
+                    # 4c. Odd-degree vertices need a pen lift to make the trail Eulerian
+                    virtual_id = len(raw_paths)
+                    unpaired = list(odd_vertices)
+                    while len(unpaired) > 1:
+                        u = unpaired.pop(0)
+                        best_j, best_d = -1, float('inf')
+                        for j, v in enumerate(unpaired):
+                            d = math.sqrt((vertex_coords[u][0] - vertex_coords[v][0]) ** 2 +
+                                           (vertex_coords[u][1] - vertex_coords[v][1]) ** 2)
+                            if d < best_d:
+                                best_d = d
+                                best_j = j
+                        v = unpaired.pop(best_j)
+                        graph.setdefault(u, []).append({"to": v, "id": virtual_id, "virtual": True, "path": None})
+                        graph.setdefault(v, []).append({"to": u, "id": virtual_id, "virtual": True, "path": None})
+                        virtual_id += 1
+
+                    # 4d. Hierholzer's algorithm with a "go straightest" tie-breaker at junctions
+                    used_edge_ids = set()
+
+                    def edge_tangent(edge, u):
+                        if edge["virtual"] or not edge["path"] or len(edge["path"]) < 2:
+                            vx = vertex_coords[edge["to"]][0] - vertex_coords[u][0]
+                            vy = vertex_coords[edge["to"]][1] - vertex_coords[u][1]
+                        else:
+                            p0, p1 = edge["path"][0], edge["path"][min(4, len(edge["path"]) - 1)]
+                            vx, vy = p1[0] - p0[0], p1[1] - p0[1]
+                        d = math.sqrt(vx * vx + vy * vy)
+                        return (vx / d, vy / d) if d > 0 else (0.0, 0.0)
+
+                    def pick_next_edge(u, incoming_dir):
+                        options = [e for e in graph.get(u, []) if e["id"] not in used_edge_ids]
+                        if not options:
+                            return None
+                        if incoming_dir is None or len(options) == 1:
+                            return options[0]
+                        best_edge, best_score = options[0], -2.0
+                        for e in options:
+                            tx, ty = edge_tangent(e, u)
+                            score = incoming_dir[0] * tx + incoming_dir[1] * ty
+                            if score > best_score:
+                                best_score = score
+                                best_edge = e
+                        return best_edge
+
+                    def hierholzer(start_v):
+                        vertex_stack = [start_v]
+                        dir_stack = [None]
+                        edge_stack = [None]
+                        result_edges = []
+                        while vertex_stack:
+                            u = vertex_stack[-1]
+                            edge = pick_next_edge(u, dir_stack[-1])
+                            if edge is not None:
+                                used_edge_ids.add(edge["id"])
+                                tx, ty = edge_tangent(edge, u)
+                                vertex_stack.append(edge["to"])
+                                dir_stack.append((tx, ty))
+                                edge_stack.append(edge)
+                            else:
+                                popped_edge = edge_stack.pop()
+                                vertex_stack.pop()
+                                dir_stack.pop()
+                                if popped_edge is not None:
+                                    result_edges.append(popped_edge)
+                        result_edges.reverse()
+                        return result_edges
+
+                    remaining_vertices = list(graph.keys())
+                    for v in remaining_vertices:
+                        if any(e["id"] not in used_edge_ids for e in graph.get(v, [])):
+                            circuit = hierholzer(v)
+                            if not circuit:
+                                continue
+                            current_stroke = []
+                            for edge in circuit:
+                                if edge["virtual"]:
+                                    if current_stroke:
+                                        completed_strokes.append(current_stroke)
+                                        current_stroke = []
+                                    continue
+                                pts = edge["path"]
+                                if not current_stroke:
+                                    current_stroke = list(pts)
+                                else:
+                                    current_stroke.extend(pts[1:])
+                            if current_stroke:
+                                completed_strokes.append(current_stroke)
 
                 # Any fragment that never made it into the graph (degenerate 1-pixel case) is
                 # dropped rather than force-glued -- silently losing a sliver is far less harmful
@@ -721,13 +800,324 @@ class KolamAnalyzer:
                 if len(rpath) < 2:
                     continue
 
-                # Downsample path points to make it smooth and lightweight
-                downsampled = []
+                # ==================================================
+                # LOCAL HOOK/LOOP RECONSTRUCTION FROM ORIGINAL IMAGE
+                # ==================================================
+                h_img, w_img = binary_img.shape
+                n_pts = len(rpath)
+                
+                # 1. Associate each path point with its single closest dot within a reasonable threshold
+                dot_assoc = [None] * n_pts
                 for idx, pt in enumerate(rpath):
-                    if idx % 3 == 0 or idx == len(rpath) - 1:
-                        downsampled.append({"x": float(pt[0]), "y": float(pt[1])})
-                if len(downsampled) < 2:
+                    best_dot = None
+                    best_d = float('inf')
+                    for dot in dots:
+                        d = math.sqrt((pt[0] - dot["x"])**2 + (pt[1] - dot["y"])**2)
+                        if d < best_d:
+                            best_d = d
+                            best_dot = dot
+                    if best_d < avg_spacing * 1.25:
+                        dot_assoc[idx] = best_dot
+
+                # 2. Identify hooks per dot
+                is_hook = [False] * n_pts
+                hook_dots = [None] * n_pts
+                
+                for dot in dots:
+                    dcx, dcy = dot["x"], dot["y"]
+                    r_val = dot.get("radius", 6.0) or 6.0
+                    
+                    # Find all indices associated with this dot
+                    near_indices = [idx for idx, d in enumerate(dot_assoc) if d == dot]
+                    if not near_indices:
+                        continue
+                        
+                    # Group into contiguous index ranges
+                    ranges = []
+                    start_r = near_indices[0]
+                    prev_r = near_indices[0]
+                    for idx in near_indices[1:]:
+                        if idx == prev_r + 1:
+                            prev_r = idx
+                        else:
+                            ranges.append((start_r, prev_r))
+                            start_r = idx
+                            prev_r = idx
+                    ranges.append((start_r, prev_r))
+                    
+                    for r_start, r_end in ranges:
+                        if r_end - r_start < 2:
+                            continue
+                            
+                        # Calculate angular sweep around dot center to confirm it's a hook
+                        angles = []
+                        for idx in range(r_start, r_end + 1):
+                            pt = rpath[idx]
+                            ang = math.atan2(pt[1] - dcy, pt[0] - dcx)
+                            angles.append(ang)
+                        unwrapped = np.unwrap(angles)
+                        sweep = float(np.max(unwrapped) - np.min(unwrapped))
+                        
+                        if sweep > 0.8:
+                            for idx in range(r_start, r_end + 1):
+                                is_hook[idx] = True
+                                hook_dots[idx] = dot
+
+                # 3. Reconstruct each hook segment around its associated dot
+                reconstructed_rpath = []
+                idx = 0
+                while idx < n_pts:
+                    if not is_hook[idx]:
+                        reconstructed_rpath.append(rpath[idx])
+                        idx += 1
+                    else:
+                        h_start = idx
+                        associated_dot = hook_dots[h_start]
+                        while idx < n_pts and is_hook[idx] and hook_dots[idx] == associated_dot:
+                            idx += 1
+                        h_end = idx - 1
+                        
+                        dcx = associated_dot["x"]
+                        dcy = associated_dot["y"]
+                        dot_r = associated_dot.get("radius", 6.0) or 6.0
+                        
+                        # Calculate start and end angles
+                        pt_start = rpath[h_start]
+                        pt_end = rpath[h_end]
+                        ang_start = math.atan2(pt_start[1] - dcy, pt_start[0] - dcx)
+                        ang_end = math.atan2(pt_end[1] - dcy, pt_end[0] - dcx)
+                        
+                        # Unwrap angles to step smoothly
+                        diff = ang_end - ang_start
+                        while diff > math.pi:
+                            ang_end -= 2 * math.pi
+                            diff = ang_end - ang_start
+                        while diff < -math.pi:
+                            ang_end += 2 * math.pi
+                            diff = ang_end - ang_start
+                            
+                        num_steps = max(15, (h_end - h_start) * 2)
+                        angles = np.linspace(ang_start, ang_end, num_steps)
+                        
+                        # Cast rays to find midpoints of the original binary mask
+                        radii = []
+                        valid_steps = []
+                        for step_idx, theta in enumerate(angles):
+                            cos_t = math.cos(theta)
+                            sin_t = math.sin(theta)
+                            
+                            white_segments = []
+                            current_segment = []
+                            
+                            # Start outside the dot to avoid sampling the dot itself
+                            start_dist = int(dot_r * 1.3)
+                            end_dist = int(avg_spacing * 1.3)
+                            
+                            for r in range(start_dist, end_dist):
+                                rx = dcx + r * cos_t
+                                ry = dcy + r * sin_t
+                                ix, iy = int(round(rx)), int(round(ry))
+                                if 0 <= ix < w_img and 0 <= iy < h_img:
+                                    if binary_img[iy, ix] == 255:
+                                        current_segment.append(r)
+                                    else:
+                                        if current_segment:
+                                            white_segments.append(current_segment)
+                                            current_segment = []
+                                else:
+                                    break
+                            if current_segment:
+                                white_segments.append(current_segment)
+                                
+                            if white_segments:
+                                # Use the first white segment (which is the curve)
+                                loop_segment = white_segments[0]
+                                mid_r = float(sum(loop_segment)) / len(loop_segment)
+                                radii.append(mid_r)
+                                valid_steps.append(step_idx)
+                            else:
+                                radii.append(None)
+                                
+                        rec_pts = []
+                        if len(valid_steps) >= 3:
+                            # Fill in any None values using linear interpolation
+                            for step_idx in range(num_steps):
+                                if radii[step_idx] is None:
+                                    before_idx = max([v for v in valid_steps if v < step_idx], default=valid_steps[0])
+                                    after_idx = min([v for v in valid_steps if v > step_idx], default=valid_steps[-1])
+                                    r_before = radii[before_idx]
+                                    r_after = radii[after_idx]
+                                    if before_idx == after_idx:
+                                        radii[step_idx] = r_before
+                                    else:
+                                        t = (step_idx - before_idx) / (after_idx - before_idx)
+                                        radii[step_idx] = r_before + t * (r_after - r_before)
+                                        
+                            # Smooth the radii sequence using moving average (window size 5)
+                            smoothed_radii = []
+                            for step_idx in range(num_steps):
+                                window_vals = []
+                                for offset in [-2, -1, 0, 1, 2]:
+                                    w_idx = min(max(0, step_idx + offset), num_steps - 1)
+                                    window_vals.append(radii[w_idx])
+                                smoothed_radii.append(sum(window_vals) / 5.0)
+                                
+                            # Convert back to Cartesian coordinates
+                            for step_idx in range(num_steps):
+                                r_val = smoothed_radii[step_idx]
+                                theta = angles[step_idx]
+                                rx = dcx + r_val * math.cos(theta)
+                                ry = dcy + r_val * math.sin(theta)
+                                rec_pts.append((rx, ry))
+                                
+                        if len(rec_pts) >= 5:
+                            # Apply safety clearance constraint
+                            safety_margin = 3.5
+                            min_clearance = dot_r + safety_margin
+                            
+                            safe_rec_pts = []
+                            for rx, ry in rec_pts:
+                                dist = math.sqrt((rx - dcx)**2 + (ry - dcy)**2)
+                                if dist < min_clearance:
+                                    if dist > 0.1:
+                                        rx = dcx + (rx - dcx) / dist * min_clearance
+                                        ry = dcy + (ry - dcy) / dist * min_clearance
+                                    else:
+                                        rx = dcx + min_clearance
+                                        ry = dcy
+                                safe_rec_pts.append((rx, ry))
+                                
+                            # Smooth blend at boundaries (Hermite/Linear) to preserve entry/exit positions and tangents
+                            blend_len = min(4, len(safe_rec_pts) // 2)
+                            for j in range(blend_len):
+                                t_start = j / float(blend_len - 1) if blend_len > 1 else 1.0
+                                orig_start = rpath[min(h_start + j, h_end)]
+                                safe_rec_pts[j] = (
+                                    (1.0 - t_start) * orig_start[0] + t_start * safe_rec_pts[j][0],
+                                    (1.0 - t_start) * orig_start[1] + t_start * safe_rec_pts[j][1]
+                                )
+                                t_end = j / float(blend_len - 1) if blend_len > 1 else 1.0
+                                k = len(safe_rec_pts) - 1 - j
+                                orig_end = rpath[max(h_end - j, h_start)]
+                                safe_rec_pts[k] = (
+                                    (1.0 - t_end) * orig_end[0] + t_end * safe_rec_pts[k][0],
+                                    (1.0 - t_end) * orig_end[1] + t_end * safe_rec_pts[k][1]
+                                )
+                            reconstructed_rpath.extend(safe_rec_pts)
+                        else:
+                            # Fallback if ray-casting failed to find the loop
+                            reconstructed_rpath.extend(rpath[h_start : h_end + 1])
+                rpath = reconstructed_rpath
+
+                # 1. Remove duplicate/consecutive identical points
+                unique_pts = []
+                for pt in rpath:
+                    pt_xy = (float(pt[0]), float(pt[1]))
+                    if not unique_pts or unique_pts[-1] != pt_xy:
+                        unique_pts.append(pt_xy)
+                if len(unique_pts) < 2:
                     continue
+
+                # 2. Local moving average to reduce tiny jitter
+                jitter_free = []
+                n_pts = len(unique_pts)
+                for i in range(n_pts):
+                    if i == 0 or i == n_pts - 1:
+                        jitter_free.append(unique_pts[i])
+                    else:
+                        p_prev = unique_pts[i-1]
+                        p_curr = unique_pts[i]
+                        p_next = unique_pts[i+1]
+                        mx = (p_prev[0] + p_curr[0] + p_next[0]) / 3.0
+                        my = (p_prev[1] + p_curr[1] + p_next[1]) / 3.0
+                        jitter_free.append((mx, my))
+
+                # 3. Calculate cumulative arc length
+                dists = [0.0]
+                for j in range(1, len(jitter_free)):
+                    dx = jitter_free[j][0] - jitter_free[j-1][0]
+                    dy = jitter_free[j][1] - jitter_free[j-1][1]
+                    dists.append(dists[-1] + math.sqrt(dx*dx + dy*dy))
+
+                total_length = dists[-1]
+                if total_length < 2.0:
+                    continue
+
+                # Resample at uniform arc-length spacing
+                step_size = max(3.0, avg_spacing * 0.2)
+                num_samples = max(4, int(round(total_length / step_size)))
+                resampled_pts = []
+                for k in range(num_samples + 1):
+                    target_d = (k / num_samples) * total_length
+                    idx = 0
+                    while idx < len(dists) - 1 and dists[idx+1] < target_d:
+                        idx += 1
+                    d0 = dists[idx]
+                    d1 = dists[idx+1]
+                    p0 = jitter_free[idx]
+                    p1 = jitter_free[idx+1]
+                    if d1 - d0 < 1e-6:
+                        t = 0.0
+                    else:
+                        t = (target_d - d0) / (d1 - d0)
+                    rx = p0[0] + t * (p1[0] - p0[0])
+                    ry = p0[1] + t * (p1[1] - p0[1])
+                    resampled_pts.append((rx, ry))
+
+                # 4. Local curvature-aware smoothing via normalized Gaussian kernel (window size 5)
+                smoothed_pts = []
+                n_res = len(resampled_pts)
+                weights = [0.06, 0.25, 0.38, 0.25, 0.06] # normalized weights for window size 5
+                for i in range(n_res):
+                    if i < 2 or i >= n_res - 2:
+                        smoothed_pts.append(resampled_pts[i])
+                    else:
+                        sx, sy = 0.0, 0.0
+                        for w_idx, offset in enumerate([-2, -1, 0, 1, 2]):
+                            px, py = resampled_pts[i + offset]
+                            sx += px * weights[w_idx]
+                            sy += py * weights[w_idx]
+                        smoothed_pts.append((sx, sy))
+
+                # 5. Project/validate smoothed points against original Kolam curve (binary mask)
+                # to guarantee they stay exactly on the ink and never shortcut
+                h, w = binary_img.shape
+                final_pts = []
+                for sx, sy in smoothed_pts:
+                    ix = int(round(sx))
+                    iy = int(round(sy))
+                    
+                    # If it's inside the white stroke mask, it's already perfectly on the ink.
+                    # We do not project it, preserving the maximum possible curve smoothness.
+                    if 0 <= ix < w and 0 <= iy < h and binary_img[iy, ix] == 255:
+                        final_pts.append((sx, sy))
+                    else:
+                        # If it drifted outside the white ink mask, project it back to the nearest centerline skeleton point
+                        best_p = min(pixels, key=lambda p: (p[0] - sx)**2 + (p[1] - sy)**2)
+                        # We project it directly to the skeleton point to pull it back onto the centerline
+                        final_pts.append((float(best_p[0]), float(best_p[1])))
+
+                # 6. Apply Dot Safety Constraint (slide along boundary if entering dot footprint)
+                safe_final_pts = []
+                for px, py in final_pts:
+                    safe_pt = (px, py)
+                    for (cx, cy), erase_r in dot_radii.items():
+                        dist_to_dot = math.sqrt((px - cx)**2 + (py - cy)**2)
+                        if dist_to_dot < erase_r:
+                            dx = px - cx
+                            dy = py - cy
+                            len_d = math.sqrt(dx*dx + dy*dy)
+                            if len_d > 0.1:
+                                px = cx + (dx / len_d) * erase_r
+                                py = cy + (dy / len_d) * erase_r
+                            else:
+                                px = cx + erase_r
+                                py = cy
+                            safe_pt = (px, py)
+                    safe_final_pts.append(safe_pt)
+
+                # Format smoothed coordinates for output
+                downsampled = [{"x": float(pt[0]), "y": float(pt[1])} for pt in safe_final_pts]
 
                 # Find which dots are near this path (highlighted nodes)
                 highlighted_nodes = []
